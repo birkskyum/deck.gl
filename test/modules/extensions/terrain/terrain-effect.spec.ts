@@ -3,14 +3,15 @@
 // Copyright (c) vis.gl contributors
 
 import {test, expect, vi} from 'vitest';
-import {CompositeLayer, Deck, Layer, WebMercatorViewport} from '@deck.gl/core';
+import {CompositeLayer, Deck, GlobeView, Layer, WebMercatorViewport} from '@deck.gl/core';
 import {_TerrainExtension as TerrainExtension} from '@deck.gl/extensions';
 import {TerrainEffect} from '@deck.gl/extensions/terrain/terrain-effect';
 import {TERRAIN_MODE} from '@deck.gl/extensions/terrain/shader-module';
 import {GeoJsonLayer, ScatterplotLayer, SolidPolygonLayer} from '@deck.gl/layers';
 import {TerrainLayer} from '@deck.gl/geo-layers';
-import {TerrainLoader} from '@loaders.gl/raster/terrain/index';
-import {Matrix4} from '@math.gl/core';
+import {TerrainLoader} from '@loaders.gl/raster/terrain';
+import {webgl2Adapter} from '@luma.gl/core/webgl';
+import {Matrix4} from '@math.gl/core/matrix';
 
 import type {Framebuffer} from '@luma.gl/core';
 import type {ExternalTerrain} from '@deck.gl/extensions/terrain/external-terrain';
@@ -225,6 +226,59 @@ test('TerrainEffect#without draw operation', async () => {
   lifecycle.finalize();
 });
 
+test('TerrainEffect#releases covers of removed terrain layers', async () => {
+  const terrainEffect = new TerrainEffect();
+
+  const data = [
+    [-122.45, 37.75],
+    [-122.35, 37.85]
+  ];
+  const terrainLayerA = new ScatterplotLayer({
+    id: 'terrain-a',
+    data,
+    getPosition: d => d,
+    operation: 'terrain+draw'
+  });
+  const terrainLayerB = new ScatterplotLayer({
+    id: 'terrain-b',
+    data,
+    getPosition: d => d,
+    operation: 'terrain+draw'
+  });
+  const drapeLayer = new ScatterplotLayer({
+    id: 'drape',
+    data,
+    getPosition: d => d,
+    extensions: [new TerrainExtension()],
+    terrainDrawMode: 'drape'
+  });
+
+  const lifecycle = new LifecycleTester();
+  await lifecycle.update({
+    viewport: new WebMercatorViewport({
+      width: 800,
+      height: 600,
+      longitude: -122.4,
+      latitude: 37.8,
+      zoom: 10
+    }),
+    effects: [terrainEffect],
+    layers: [terrainLayerA, terrainLayerB, drapeLayer]
+  });
+  const texture = terrainEffect.terrainCovers.get('terrain-b')?.getRenderFramebuffer()
+    ?.colorAttachments[0].texture;
+  expect(texture, 'Terrain cover is rendered').toBeTruthy();
+
+  // Removing a terrain layer, e.g. when a terrain tile is evicted, prunes its cover
+  await lifecycle.update({
+    layers: [terrainLayerA, drapeLayer]
+  });
+  expect(terrainEffect.terrainCovers.has('terrain-b'), 'Terrain cover is pruned').toBe(false);
+  expect(texture.destroyed, 'Pruned terrain cover releases its texture').toBe(true);
+
+  lifecycle.finalize();
+});
+
 const VIEWPORT = new WebMercatorViewport({
   width: 800,
   height: 600,
@@ -310,7 +364,7 @@ test('TerrainEffect#external terrain', async () => {
     externalTerrain.renderHeightMap,
     'External terrain draws the height map'
   ).toHaveBeenCalled();
-  const [{target: heightMap, bounds}] = externalTerrain.renderHeightMap.mock.lastCall!;
+  const [{framebuffer: heightMap, bounds}] = externalTerrain.renderHeightMap.mock.lastCall!;
   const [x, y] = VIEWPORT.projectFlat(SUMMIT);
   expect(
     bounds[0] < x && x < bounds[2] && bounds[1] < y && y < bounds[3],
@@ -318,8 +372,8 @@ test('TerrainEffect#external terrain', async () => {
   ).toBe(true);
   expect((bounds[2] - bounds[0]) * VIEWPORT.scale, 'Height map is padded').toBeCloseTo(64);
   expect(heightMap.width, 'Height map size').toBeGreaterThanOrEqual(64);
-  expect(getLayerUniforms(summitLayer).mode, 'TERRAIN_MODE.USE_HEIGHT_MAP_METERS').toBe(
-    TERRAIN_MODE.USE_HEIGHT_MAP_METERS
+  expect(getLayerUniforms(summitLayer).mode, 'TERRAIN_MODE.USE_HEIGHT_MAP').toBe(
+    TERRAIN_MODE.USE_HEIGHT_MAP
   );
 
   externalTerrain.renderHeightMap.mockClear();
@@ -327,8 +381,8 @@ test('TerrainEffect#external terrain', async () => {
   expect(externalTerrain.renderHeightMap, 'Height map is up to date').not.toHaveBeenCalled();
   device.beginRenderPass({framebuffer: heightMap, clearColor: [1000, 0, 0, 1]}).end();
   let pixelsHandedOver: number[] = [];
-  externalTerrain.renderHeightMap.mockImplementationOnce(({target}) => {
-    pixelsHandedOver = Array.from(device.readPixelsToArrayWebGL(target));
+  externalTerrain.renderHeightMap.mockImplementationOnce(({framebuffer}) => {
+    pixelsHandedOver = Array.from(device.readPixelsToArrayWebGL(framebuffer));
   });
   externalTerrain.id = 'terrain-with-more-tiles';
   lifecycle.render();
@@ -360,13 +414,13 @@ test('TerrainEffect#external terrain', async () => {
   // A tile inside the glacier
   const tileBounds = [x - 0.05, y - 0.05, x + 0.05, y + 0.05];
   const tile = device.createFramebuffer({width: 4, height: 4, colorAttachments: ['rgba8unorm']});
-  renderDrape({target: tile, bounds: tileBounds});
+  renderDrape({framebuffer: tile, bounds: tileBounds});
   expect(Array.from(device.readPixelsToArrayWebGL(tile)), 'Draped layer is drawn').toEqual(
     Array.from({length: 16}, () => [255, 0, 0, 255]).flat()
   );
   device.beginRenderPass({framebuffer: tile, clearColor: [0, 0, 0, 0]}).end();
   renderDrape({
-    target: tile,
+    framebuffer: tile,
     bounds: tileBounds,
     layerFilter: ({layer}) => layer.id !== 'glacier'
   });
@@ -380,11 +434,11 @@ test('TerrainEffect#external terrain', async () => {
     externalTerrain.onDrapeChange,
     "Deck's layer filter changes what the draped layers draw"
   ).toHaveBeenCalledTimes(1);
-  renderDrape({target: tile, bounds: tileBounds});
+  renderDrape({framebuffer: tile, bounds: tileBounds});
   expect(Array.from(device.readPixelsToArrayWebGL(tile)), "Deck's layer filter").toEqual(
     new Array(64).fill(0)
   );
-  renderDrape({target: tile, bounds: tileBounds, layerFilter: () => true});
+  renderDrape({framebuffer: tile, bounds: tileBounds, layerFilter: () => true});
   expect(
     Array.from(device.readPixelsToArrayWebGL(tile)),
     "Deck's layer filter and the host's"
@@ -442,7 +496,7 @@ test('TerrainEffect#external terrain', async () => {
   externalTerrainLayer = new ExternalTerrainLayer({id: 'external-terrain', externalTerrain});
   await lifecycle.update({layers: [externalTerrainLayer, summitLayer, hutLayer, glacierLayer]});
 
-  // A terrain layer that is still loading leaves the meters in the height map until it draws
+  // A terrain layer that is still loading leaves the external terrain's heights until it draws
   await lifecycle.update({
     layers: [
       new LoadingTerrainLayer({id: 'loading-terrain', operation: 'terrain+draw'}),
@@ -452,8 +506,8 @@ test('TerrainEffect#external terrain', async () => {
     ]
   });
   expect(externalTerrain.setDrapeRenderer).toHaveBeenLastCalledWith(null);
-  expect(getLayerUniforms(summitLayer).mode, 'Height map still in meters').toBe(
-    TERRAIN_MODE.USE_HEIGHT_MAP_METERS
+  expect(getLayerUniforms(summitLayer).mode, 'Heights of the external terrain').toBe(
+    TERRAIN_MODE.USE_HEIGHT_MAP
   );
 
   // Terrain layers take precedence
@@ -500,8 +554,8 @@ test('TerrainEffect#external terrain', async () => {
     ]
   });
   expect(externalTerrain.setDrapeRenderer).toHaveBeenLastCalledWith(renderDrape);
-  expect(getLayerUniforms(summitLayer).mode, 'TERRAIN_MODE.USE_HEIGHT_MAP_METERS').toBe(
-    TERRAIN_MODE.USE_HEIGHT_MAP_METERS
+  expect(getLayerUniforms(summitLayer).mode, 'TERRAIN_MODE.USE_HEIGHT_MAP').toBe(
+    TERRAIN_MODE.USE_HEIGHT_MAP
   );
 
   // A hidden external terrain layer, with no other terrain layer, still stands for the terrain
@@ -514,7 +568,7 @@ test('TerrainEffect#external terrain', async () => {
   });
   expect(externalTerrain.setDrapeRenderer).toHaveBeenLastCalledWith(renderDrape);
   expect(getLayerUniforms(summitLayer).mode, 'Hidden external terrain').toBe(
-    TERRAIN_MODE.USE_HEIGHT_MAP_METERS
+    TERRAIN_MODE.USE_HEIGHT_MAP
   );
 
   // Without terrain, layers draw as usual
@@ -540,8 +594,8 @@ webglTest('TerrainEffect#picks layers draped over external terrain', async () =>
   const webglContext = canvas.getContext('webgl2', {preserveDrawingBuffer: true});
   const externalTerrain = {
     id: 'terrain',
-    renderHeightMap: ({target}: {target: Framebuffer}) => {
-      target.device.beginRenderPass({framebuffer: target, clearColor: [2000, 0, 0, 1]}).end();
+    renderHeightMap: ({framebuffer}: {framebuffer: Framebuffer}) => {
+      framebuffer.device.beginRenderPass({framebuffer, clearColor: [2000, 0, 0, 1]}).end();
     }
   };
   // Away from the center of the view, and at different latitudes
@@ -552,7 +606,7 @@ webglTest('TerrainEffect#picks layers draped over external terrain', async () =>
     [longitude - 0.004, latitude + 0.001]
   ];
   const deck = new Deck({
-    gl: webglContext!,
+    device: webgl2Adapter.attach(webglContext!),
     width: 600,
     height: 300,
     useDevicePixels: false,
@@ -642,8 +696,8 @@ webglTest('TerrainEffect#picks draped layers across a switch of the terrain sour
   const webglContext = canvas.getContext('webgl2', {preserveDrawingBuffer: true});
   const externalTerrain = {
     id: 'terrain',
-    renderHeightMap: ({target}: {target: Framebuffer}) => {
-      target.device.beginRenderPass({framebuffer: target, clearColor: [500, 0, 0, 1]}).end();
+    renderHeightMap: ({framebuffer}: {framebuffer: Framebuffer}) => {
+      framebuffer.device.beginRenderPass({framebuffer, clearColor: [500, 0, 0, 1]}).end();
     },
     setDrapeRenderer: vi.fn()
   };
@@ -678,7 +732,7 @@ webglTest('TerrainEffect#picks draped layers across a switch of the terrain sour
     extensions: [new TerrainExtension()]
   });
   const deck = new Deck({
-    gl: webglContext!,
+    device: webgl2Adapter.attach(webglContext!),
     width: 600,
     height: 300,
     useDevicePixels: false,
@@ -729,14 +783,12 @@ webglTest('TerrainEffect#raises offset layers by the ground height at their lati
   const groundHeight = 1000000;
   const externalTerrain = {
     id: 'terrain',
-    renderHeightMap: ({target}: {target: Framebuffer}) => {
-      target.device
-        .beginRenderPass({framebuffer: target, clearColor: [groundHeight, 0, 0, 1]})
-        .end();
+    renderHeightMap: ({framebuffer}: {framebuffer: Framebuffer}) => {
+      framebuffer.device.beginRenderPass({framebuffer, clearColor: [groundHeight, 0, 0, 1]}).end();
     }
   };
   const deck = new Deck({
-    gl: webglContext!,
+    device: webgl2Adapter.attach(webglContext!),
     width: 600,
     height: 300,
     useDevicePixels: false,
@@ -766,6 +818,74 @@ webglTest('TerrainEffect#raises offset layers by the ground height at their lati
     expect(deck.pickObject({x, y})?.layer?.id, 'Point on the terrain far from the center').toBe(
       'south'
     );
+  } finally {
+    deck.finalize();
+    webglContext!.getExtension('WEBGL_lose_context')?.loseContext();
+  }
+});
+
+webglTest('TerrainEffect#follows external terrain on a globe', async () => {
+  const canvas = document.createElement('canvas');
+  canvas.width = 600;
+  canvas.height = 400;
+  const webglContext = canvas.getContext('webgl2', {preserveDrawingBuffer: true});
+  // High enough to tell the ground from sea level
+  const groundHeight = 1000000;
+  const externalTerrain: ExternalTerrain = {
+    id: 'terrain',
+    renderHeightMap: ({framebuffer}) => {
+      framebuffer.device.beginRenderPass({framebuffer, clearColor: [groundHeight, 0, 0, 1]}).end();
+    }
+  };
+  const deck = new Deck({
+    device: webgl2Adapter.attach(webglContext!),
+    width: 600,
+    height: 400,
+    useDevicePixels: false,
+    controller: false,
+    views: new GlobeView({}),
+    viewState: {longitude: 0, latitude: 10, zoom: 1},
+    layers: [
+      new ExternalTerrainLayer({id: 'external-terrain', externalTerrain}),
+      new SolidPolygonLayer({
+        id: 'glacier',
+        data: [
+          [
+            [-8, 30],
+            [8, 30],
+            [8, 40],
+            [-8, 40]
+          ]
+        ],
+        getPolygon: d => d,
+        pickable: true,
+        extensions: [new TerrainExtension()]
+      }),
+      new ScatterplotLayer({
+        id: 'summit',
+        data: [[20, 35]],
+        getPosition: d => d,
+        getRadius: 5,
+        radiusUnits: 'pixels',
+        pickable: true,
+        extensions: [new TerrainExtension()]
+      })
+    ]
+  });
+
+  try {
+    await waitForRender(deck);
+    const viewport = deck.getViewports()[0];
+    const pickLayerId = (position: number[]) => {
+      const [x, y] = viewport.project(position);
+      return deck.pickObject({x, y})?.layer?.id;
+    };
+    expect(pickLayerId([20, 35, groundHeight]), 'Offset layer on the ground').toBe('summit');
+    expect(pickLayerId([20, 35, 0]), 'Offset layer has left sea level').toBeUndefined();
+    expect(pickLayerId([-7.5, 30.5, groundHeight]), 'Inside the draped layer').toBe('glacier');
+    expect(pickLayerId([7.5, 39.5, groundHeight]), 'Inside the draped layer').toBe('glacier');
+    expect(pickLayerId([-8.8, 29.2, groundHeight]), 'Outside the draped layer').toBeUndefined();
+    expect(pickLayerId([8.8, 40.8, groundHeight]), 'Outside the draped layer').toBeUndefined();
   } finally {
     deck.finalize();
     webglContext!.getExtension('WEBGL_lose_context')?.loseContext();

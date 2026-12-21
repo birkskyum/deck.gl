@@ -16,7 +16,7 @@ type Bounds = [minX: number, minY: number, maxX: number, maxY: number];
 
 /** Draws the draped layers into a framebuffer, as the TerrainEffect hands it over */
 type DrapeRenderer = (opts: {
-  target: Framebuffer;
+  framebuffer: Framebuffer;
   bounds: Bounds;
   layerFilter?: (context: FilterContext) => boolean;
   devicePixelRatio?: number;
@@ -24,7 +24,7 @@ type DrapeRenderer = (opts: {
 
 /** What MapLibre passes to a custom layer's `renderToTerrainTile` */
 export type TerrainTileInput = {
-  tileID: {canonical: {x: number; y: number; z: number}; wrap: number};
+  tileID: {canonical: {x: number; y: number; z: number}; wrap?: number};
   width: number;
   height: number;
 };
@@ -65,12 +65,12 @@ export class MapLibreTerrain {
     this.renderTerrainHeightMap = renderParameters?.renderTerrainHeightMap ?? null;
   }
 
-  renderHeightMap({target, bounds}: {target: Framebuffer; bounds: Bounds}): void {
+  renderHeightMap({framebuffer, bounds}: {framebuffer: Framebuffer; bounds: Bounds}): void {
     const [minX, minY, maxX, maxY] = bounds;
     this.renderTerrainHeightMap?.({
-      texture: target.colorAttachments[0].texture.handle as WebGLTexture,
-      width: target.width,
-      height: target.height,
+      texture: framebuffer.colorAttachments[0].texture.handle as WebGLTexture,
+      width: framebuffer.width,
+      height: framebuffer.height,
       bounds: [minX / WORLD_SIZE, 1 - maxY / WORLD_SIZE, maxX / WORLD_SIZE, 1 - minY / WORLD_SIZE]
     });
   }
@@ -123,11 +123,11 @@ export class MapLibreTerrain {
     }
     const {x, y, z} = tileID.canonical;
     const tileSize = WORLD_SIZE / 2 ** z;
-    const minX = (x + tileID.wrap * 2 ** z) * tileSize;
+    const minX = (x + (tileID.wrap ?? 0) * 2 ** z) * tileSize;
     const maxY = WORLD_SIZE - y * tileSize;
     const cssTileSize = WORLD_SIZE * 2 ** (this.map.getZoom() - z);
     this.drapeRenderer!({
-      target,
+      framebuffer: target,
       bounds: [minX, maxY - tileSize, minX + tileSize, maxY],
       layerFilter,
       devicePixelRatio: width / cssTileSize
