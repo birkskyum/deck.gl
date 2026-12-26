@@ -8,6 +8,7 @@ import {BitmapLayer, PathLayer, ScatterplotLayer, SolidPolygonLayer} from '@deck
 import {MapLibreOverlay} from '@deck.gl/maplibre';
 import {device} from '@deck.gl/test-utils';
 import {addMetersToLngLat} from '@math.gl/geospatial/web-mercator';
+// The MapLibre versions under test. README.md in this folder says why each is here.
 import {
   Map as MapLibreV4Map,
   addProtocol as addProtocolV4,
@@ -26,6 +27,11 @@ import {
   removeProtocol as removeProtocolV6
 } from 'maplibre-gl-v6';
 import {Map as MapLibreV613Map} from 'maplibre-gl-v6-13';
+import {
+  Map as MapLibreV622Map,
+  addProtocol as addProtocolV622,
+  removeProtocol as removeProtocolV622
+} from 'maplibre-gl-v6-22';
 import {test, expect, vi} from 'vitest';
 import 'maplibre-gl-v5/dist/maplibre-gl.css';
 
@@ -146,8 +152,8 @@ function readColorCentroids(map: MapLibreMap): Promise<({x: number; y: number} |
 }
 
 // Aliases in modules/maplibre/package.json pin the earliest supported release of each major, and
-// 6.13.0 as the earliest that shares its terrain. Add an alias, import, and entry here when
-// supporting a new major.
+// 6.22.0, whose globe camera targets the terrain at every zoom.
+// Add an alias, import, and entry here when supporting a new major.
 const MAPLIBRE_VERSIONS = [
   {
     version: '4.5.1',
@@ -166,6 +172,12 @@ const MAPLIBRE_VERSIONS = [
     MapClass: MapLibreV6Map,
     addProtocol: addProtocolV6,
     removeProtocol: removeProtocolV6
+  },
+  {
+    version: '6.22.0',
+    MapClass: MapLibreV622Map,
+    addProtocol: addProtocolV622,
+    removeProtocol: removeProtocolV622
   }
 ];
 
@@ -317,7 +329,8 @@ test('MapLibreOverlay moves the map to the view state the app returns', () => {
 test('MapLibreOverlay targets the terrain elevation like the MapLibre camera', () => {
   const TEST_CASES = [
     {projection: 'mercator', zoom: 10, position: [0, 0, 125]},
-    // MapLibre's globe camera targets sea level, it transitions to Web Mercator from zoom 11 to 12
+    // The mock map has no version, so it follows MapLibre before 6.22: the globe camera targets
+    // sea level and transitions to Web Mercator from zoom 11 to 12
     {projection: 'globe', zoom: 10, position: [0, 0, 0]},
     {projection: 'globe', zoom: 11.5, position: [0, 0, 62.5]},
     {projection: 'globe', zoom: 12, position: [0, 0, 125]},
